@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Image offload",
+    "description": "Keeps every model request within the image limit its route accepts. The oldest images are replaced by a bookmark with the attachment name, id, and local path, which the model can re-open with read_image, instead of failing the turn with \"At most 25 image(s) may be provided in one prompt\". Limits come from the provider's configuration, its own error, or a providerLimits override."
+  }
+}

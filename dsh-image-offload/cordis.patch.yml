@@ -1,0 +1,24 @@
+# The image-offload bundle patch: one row that keeps every model request within
+# the image limit its route accepts. The provider is the source of truth: the
+# plugin reads `maxRequestImages` (pi-ai routes) or `maxImagesPerRequest`
+# (deepseek routes) from the adapter and learns the limit a gateway states in
+# its own rejection, for example "At most 25 image(s) may be provided in one
+# prompt". Only a route that never states a limit needs `maxImages` or a
+# `providerLimits` entry.
+- insert:
+    - id: image-offload-user
+      name: '@undernapse/dsh-image-offload'
+      config:
+        # Per-route overrides for routes that state no limit of their own.
+        providerLimits: {}
+        # Spare images kept below a known limit, so a new picture still fits.
+        reserve: 2
+        # Trim before each request instead of waiting for the route to refuse.
+        proactive: true
+        # Offload the images that do not fit and retry a refused request,
+        # including gateway errors such as the 400 shown above.
+        recover: true
+        # Recoveries one turn may spend before its failure is reported.
+        maxRecoveries: 3
+        # Optional last-resort cap for routes that never state a limit:
+        # maxImages: 25
