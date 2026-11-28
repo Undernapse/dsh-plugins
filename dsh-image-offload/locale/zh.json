@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "图片转存",
+    "description": "让每次模型请求的图片数量不超过该线路允许的上限。最旧的图片会被替换为包含附件名称、ID 和本地路径的书签，模型可用 read_image 重新打开，而不会因“At most 25 image(s) may be provided in one prompt”使整个回合失败。上限来自提供商配置、提供商自身的报错或 providerLimits 覆盖项。"
+  }
+}

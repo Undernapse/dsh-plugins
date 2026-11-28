@@ -1,0 +1,35 @@
+{
+  "name": "@undernapse/dsh-image-offload",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Keeps model requests within the image limit their route accepts, referencing the oldest images instead of sending them",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Undernapse/dsh-plugins.git",
+    "directory": "dsh-image-offload"
+  },
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "lib/plan.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "license": "MIT"
+}
