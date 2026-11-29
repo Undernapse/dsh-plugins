@@ -64,6 +64,8 @@ export const DEFAULTS = Object.freeze({
 	maxResumesPerSession: 2,
 	sessionResumeWindowMs: 3600000,
 	sweepOnStart: true,
+	resumeInterrupted: true,
+	interruptedText: 'The Harness restarted during this turn. Continue from where you stopped.',
 	diagnosticsFile: '',
 	// How often the watchdog looks for new failures, and how far back a
 	// conversation found by that periodic look may have failed.
@@ -149,6 +151,12 @@ export function resolveConfig(config = {}) {
 	if (typeof merged.sweepOnStart !== 'boolean') {
 		throw new TypeError('request-resume: "sweepOnStart" must be a boolean');
 	}
+	if (typeof merged.resumeInterrupted !== 'boolean') {
+		throw new TypeError('request-resume: "resumeInterrupted" must be a boolean');
+	}
+	if (typeof merged.interruptedText !== 'string' || merged.interruptedText.trim() === '') {
+		throw new TypeError('request-resume: "interruptedText" must be a non-empty string');
+	}
 	if (typeof merged.diagnosticsFile !== 'string') {
 		throw new TypeError('request-resume: "diagnosticsFile" must be a string path');
 	}
@@ -169,6 +177,8 @@ export function resolveConfig(config = {}) {
 		maxResumesPerSession: count(merged.maxResumesPerSession, 'maxResumesPerSession'),
 		sessionResumeWindowMs: count(merged.sessionResumeWindowMs, 'sessionResumeWindowMs'),
 		sweepOnStart: merged.sweepOnStart,
+		resumeInterrupted: merged.resumeInterrupted,
+		interruptedText: merged.interruptedText,
 		diagnosticsFile: merged.diagnosticsFile,
 		sweepDays: count(merged.sweepDays, 'sweepDays'),
 		sweepMaxSessions: count(merged.sweepMaxSessions, 'sweepMaxSessions'),
@@ -198,6 +208,33 @@ export function isHopeless(policy, failure) {
 	const code = failure?.code;
 	if (typeof code !== 'string') return false;
 	return PERMANENT_CODES.includes(code) || !policy.resumeCodes.includes(code);
+}
+
+/**
+ * Decide whether a stored log ends on a turn the Harness never finished.
+ *
+ * That is what a restart in the middle of a turn leaves behind: no `turn/end`
+ * at all when the log was never read again, or a `turn/end` closed after the
+ * fact with the `interrupted` reason by agent-loop resume or by a cold read
+ * through the Session query. Every other ending was somebody's decision — the
+ * user aborted it, it completed, it was blocked, or a fork closed it — and is
+ * not resumed.
+ * @param {readonly object[]} events - the tail, oldest first.
+ * @param {number} cutoff - oldest acceptable interruption time.
+ * @returns {{seq: number, turn: number | undefined} | undefined} the interruption facts.
+ */
+export function interruptionFromTail(events, cutoff) {
+	const ending = events.findLast(event => event.type === 'turn/end');
+	const start = events.findLast(event => event.type === 'turn/start');
+	// A turn that started after the last ending is still open: the process
+	// stopped before the log could record how it ended.
+	if (start !== undefined && (ending === undefined || start.seq > ending.seq)) {
+		if (start.time < cutoff) return undefined;
+		return { seq: start.seq, turn: start.data?.turn };
+	}
+	if (ending === undefined) return undefined;
+	if (ending.data?.reason?.kind !== 'interrupted' || ending.time < cutoff) return undefined;
+	return { seq: ending.seq, turn: ending.data.turn };
 }
 
 /**

@@ -6,6 +6,7 @@ import {
 	DEFAULTS,
 	PERMANENT_CODES,
 	Pending,
+	interruptionFromTail,
 	isHopeless,
 	isResumable,
 	probeDelay,
@@ -204,4 +205,43 @@ test('a window of zero never expires the count', () => {
 	const continues = new Continues(policy);
 	continues.spend('a', 0);
 	assert.equal(continues.allow('a', 1e12).allowed, false);
+});
+
+test('a crash-orphaned turn is found whether or not it was repaired', () => {
+	const now = Date.now();
+	const cutoff = now - 1000;
+	// The log was never read again: the last turn has no ending at all.
+	assert.deepEqual(interruptionFromTail([
+		{ seq: 4, type: 'turn/start', time: now - 10, data: { turn: 2 } },
+		{ seq: 5, type: 'step/start', time: now - 9, data: {} }
+	], cutoff), { seq: 4, turn: 2 });
+	// Agent-loop resume appended the closer the Harness uses for exactly this.
+	assert.deepEqual(interruptionFromTail([
+		{ seq: 4, type: 'turn/start', time: now - 10, data: { turn: 2 } },
+		{ seq: 5, type: 'turn/end', time: now - 5, data: { turn: 2, reason: { kind: 'interrupted' } } }
+	], cutoff), { seq: 5, turn: 2 });
+	// Every other ending was somebody's decision, so it is left alone.
+	for (const kind of ['completed', 'aborted', 'blocked', 'forked', 'max-tokens']) {
+		assert.equal(interruptionFromTail([
+			{ seq: 5, type: 'turn/end', time: now, data: { turn: 2, reason: { kind } } }
+		], cutoff), undefined, kind);
+	}
+	// An interruption outside the window is left to the user.
+	assert.equal(interruptionFromTail([
+		{ seq: 4, type: 'turn/start', time: now - 5000, data: { turn: 2 } }
+	], cutoff), undefined);
+	// A window with no turn in it is not an interruption.
+	assert.equal(interruptionFromTail([
+		{ seq: 3, type: 'step/end', time: now, data: {} }
+	], cutoff), undefined);
+	assert.equal(interruptionFromTail([], cutoff), undefined);
+});
+
+test('the interrupted settings resolve and validate like the others', () => {
+	assert.equal(DEFAULTS.resumeInterrupted, true);
+	assert.ok(DEFAULTS.interruptedText.length > 0);
+	assert.equal(resolveConfig().resumeInterrupted, true);
+	assert.equal(resolveConfig({ resumeInterrupted: false }).resumeInterrupted, false);
+	assert.throws(() => resolveConfig({ resumeInterrupted: 'no' }), /"resumeInterrupted" must be a boolean/);
+	assert.throws(() => resolveConfig({ interruptedText: '   ' }), /"interruptedText" must be a non-empty string/);
 });

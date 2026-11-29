@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { apply } from '../index.js';
+import { resolveConfig } from '../lib/watch.js';
 
 /** Wait until a predicate holds, so timers settle without fixed sleeps. */
 async function until(predicate, label = 'condition', timeoutMs = 2000) {
@@ -478,4 +479,71 @@ test('a bad setting fails activation', () => {
 	const state = createContext();
 	assert.throws(() => apply(state.ctx, { maxProbes: -1 }), /"maxProbes"/);
 	assert.throws(() => apply(state.ctx, { tailEvents: 0 }), /"tailEvents" must be a positive integer/);
+});
+
+/** The stored tail of a turn a restart interrupted. */
+function interruptedTail({ repaired = true, turn = 2, time = Date.now() } = {}) {
+	const events = [
+		{ seq: 3, type: 'turn/end', time: time - 20, data: { turn: 1, reason: { kind: 'completed' } } },
+		{ seq: 4, type: 'turn/start', time: time - 10, data: { turn } },
+		{ seq: 5, type: 'step/start', time: time - 9, data: { turn, step: 1 } }
+	];
+	if (repaired) {
+		events.push({ seq: 6, type: 'turn/end', time, data: { turn, reason: { kind: 'interrupted' } } });
+	}
+	return events;
+}
+
+test('the startup scan continues a turn a restart orphaned', async () => {
+	for (const repaired of [false, true]) {
+		const state = createContext({
+			sessions: [summary('crashed', { updatedAt: Date.now() })],
+			tail: interruptedTail({ repaired }),
+			eventCount: 6
+		});
+		apply(state.ctx, { ...FAST, sweepOnStart: true });
+		await until(() => state.prompts.length === 1, `the interrupted continuation (repaired=${repaired})`);
+		assert.equal(state.prompts[0].sessionId, 'crashed');
+		assert.equal(state.prompts[0].content.length, 1);
+		assert.equal(state.prompts[0].content[0].type, 'text');
+		assert.equal(state.prompts[0].content[0].text, resolveConfig().interruptedText);
+		assert.deepEqual(state.probes, [], 'an interrupted turn needs no route probe');
+	}
+});
+
+test('an interrupted turn is not continued when that is turned off', async () => {
+	const state = createContext({
+		sessions: [summary('crashed', { updatedAt: Date.now() })],
+		tail: interruptedTail(),
+		eventCount: 6
+	});
+	apply(state.ctx, { ...FAST, sweepOnStart: true, resumeInterrupted: false });
+	await new Promise(resolve => { setTimeout(resolve, 40); });
+	assert.deepEqual(state.prompts, []);
+});
+
+test('an aborted turn is the user’s decision and is not continued', async () => {
+	const state = createContext({
+		sessions: [summary('stopped', { updatedAt: Date.now() })],
+		tail: [
+			{ seq: 4, type: 'turn/start', time: Date.now() - 10, data: { turn: 2 } },
+			{ seq: 6, type: 'turn/end', time: Date.now(), data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'user' } } } }
+		],
+		eventCount: 6
+	});
+	apply(state.ctx, { ...FAST, sweepOnStart: true });
+	await new Promise(resolve => { setTimeout(resolve, 40); });
+	assert.deepEqual(state.prompts, []);
+});
+
+test('one orphaned turn is continued once, not on every pass', async () => {
+	const state = createContext({
+		sessions: [summary('crashed', { updatedAt: Date.now() })],
+		tail: interruptedTail(),
+		eventCount: 6
+	});
+	apply(state.ctx, { ...FAST, sweepOnStart: true, rescanIntervalMs: 20 });
+	await until(() => state.prompts.length === 1, 'the first continuation');
+	await new Promise(resolve => { setTimeout(resolve, 80); });
+	assert.equal(state.prompts.length, 1);
 });
