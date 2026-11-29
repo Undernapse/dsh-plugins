@@ -367,10 +367,19 @@ export function apply(ctx, config = {}) {
 			if (failed === undefined) {
 				// A turn the Harness never finished is a restart's leftover, not a
 				// route failure: nothing to probe, so it is continued directly.
-				const interrupted = onlyLive || !policy.resumeInterrupted || events === undefined
+				let interrupted = onlyLive || !policy.resumeInterrupted || events === undefined
 					? undefined
 					: interruptionFromTail(events, cutoff);
-				if (interrupted !== undefined && resumedInterrupted.get(summary.sessionId) !== interrupted.seq) {
+				// The window can end inside one long turn whose start sits further
+				// back. Read deeper once before deciding that nothing is orphaned.
+				if (interrupted === undefined && events !== undefined && !onlyLive && policy.resumeInterrupted
+					&& !events.some(event => event.type === 'turn/end')) {
+					const deeper = await readTail(summary, Math.min(policy.sweepLookbackEvents * 8, 5000));
+					interrupted = deeper === undefined ? undefined : interruptionFromTail(deeper, cutoff);
+				}
+				if (interrupted !== undefined
+					&& resumedInterrupted.get(summary.sessionId) !== interrupted.seq
+					&& !isRunning(summary.sessionId)) {
 					await staggerInterrupted();
 					resumedInterrupted.set(summary.sessionId, interrupted.seq);
 					diag({ phase: 'interrupted-continue', session: summary.sessionId, turn: interrupted.turn ?? null });
@@ -419,6 +428,20 @@ export function apply(ctx, config = {}) {
 		} finally {
 			await handle?.close();
 		}
+	}
+
+	/**
+	 * Whether a live Agent is running a turn in this Session right now.
+	 *
+	 * The listed summary is a snapshot taken before the logs were read, and a
+	 * sweep may then run for several seconds. Re-reading the Agent right before
+	 * the prompt keeps a turn the user just started from being mistaken for an
+	 * orphan and having a message injected into live work.
+	 * @param {string} sessionId - the Session to check.
+	 * @returns {boolean} whether a turn is live.
+	 */
+	function isRunning(sessionId) {
+		return ctx.agents.get(sessionId)?.status === 'running';
 	}
 
 	/**
