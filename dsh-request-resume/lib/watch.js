@@ -234,6 +234,13 @@ export function interruptionFromTail(events, cutoff) {
 	}
 	if (ending === undefined) return undefined;
 	if (ending.data?.reason?.kind !== 'interrupted' || ending.time < cutoff) return undefined;
+	// A prompt recorded after the ending means somebody already asked to
+	// continue, and the process stopped before that turn could start. Asking
+	// again would append the same message twice.
+	const asked = events.some(event => event.seq > ending.seq
+		&& event.type === 'user/message'
+		&& (event.data?.source?.kind === 'user' || event.data?.source?.kind === 'retry'));
+	if (asked) return undefined;
 	return { seq: ending.seq, turn: ending.data.turn };
 }
 

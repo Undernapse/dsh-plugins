@@ -226,6 +226,14 @@ test('a crash-orphaned turn is found whether or not it was repaired', () => {
 			{ seq: 5, type: 'turn/end', time: now, data: { turn: 2, reason: { kind } } }
 		], cutoff), undefined, kind);
 	}
+	// A prompt already recorded after the ending is a continuation in flight:
+	// the process stopped before its turn could start, so asking again would
+	// append the same message twice.
+	assert.equal(interruptionFromTail([
+		{ seq: 4, type: 'turn/start', time: now - 10, data: { turn: 2 } },
+		{ seq: 5, type: 'turn/end', time: now - 5, data: { turn: 2, reason: { kind: 'interrupted' } } },
+		{ seq: 6, type: 'user/message', time: now - 3, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'continue' }] } }
+	], cutoff), undefined);
 	// An interruption outside the window is left to the user.
 	assert.equal(interruptionFromTail([
 		{ seq: 4, type: 'turn/start', time: now - 5000, data: { turn: 2 } }
