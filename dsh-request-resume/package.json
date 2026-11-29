@@ -2,7 +2,7 @@
   "name": "@undernapse/dsh-request-resume",
   "version": "0.2.0",
   "private": true,
-  "description": "Watches model routes and continues every conversation stuck on one: one availability probe per provider and model, then Continue for all of them",
+  "description": "Watches model routes and continues every conversation stuck on one: one availability probe per provider and model, then Continue for all of them, plus a resume for turns a restart orphaned",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Undernapse/dsh-plugins.git",

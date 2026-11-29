@@ -20,6 +20,13 @@
  * Session closed days ago comes back with its own preset rather than one this
  * plugin guessed.
  *
+ * A restart can also orphan a turn without any failure: the process simply
+ * stopped. Such a turn is closed after the fact as `interrupted`, or left open
+ * in a log nobody read again, and the controller's Continue does not cover it
+ * because its rule wants a retryable failure. The startup sweep therefore
+ * continues those turns with a short user message — what the person would
+ * have typed — on the Session's own preset.
+ *
  * @module dsh-request-resume
  */
 
@@ -28,6 +35,7 @@ import { appendFileSync } from 'node:fs';
 import {
 	Continues,
 	Pending,
+	interruptionFromTail,
 	isHopeless,
 	isResumable,
 	probeDelay,
@@ -86,6 +94,10 @@ export function apply(ctx, config = {}) {
 	const inspected = new Map();
 	/** The failure seq already acted on per Session, so it is attempted once. */
 	const acted = new Map();
+	/** The interrupted turn already continued per Session, so it is attempted once. */
+	const resumedInterrupted = new Map();
+	/** When the last interrupted turn was continued, for the stagger. */
+	let lastInterruptedAt = 0;
 	let scanning = false;
 	/** @type {Map<string, {provider: string, model: string, timer: ReturnType<typeof setTimeout> | undefined, probes: number, startedAt: number, controller: AbortController | undefined}>} */
 	const runs = new Map();
@@ -96,6 +108,7 @@ export function apply(ctx, config = {}) {
 		continues.clear();
 		inspected.clear();
 		acted.clear();
+		resumedInterrupted.clear();
 		for (const run of runs.values()) {
 			if (run.timer !== undefined) clearTimeout(run.timer);
 			run.controller?.abort();
@@ -347,10 +360,22 @@ export function apply(ctx, config = {}) {
 				break;
 			}
 			read += 1;
-			const failed = await lastFailure(summary, lookback, cutoff);
+			const events = await readTail(summary, lookback);
+			const failed = events === undefined ? undefined : failureFromTail(events, summary.sessionId, cutoff);
 			inspected.set(summary.sessionId, summary.updatedAt);
 			diag({ phase: 'candidate', session: summary.sessionId, failed: failed ?? null });
 			if (failed === undefined) {
+				// A turn the Harness never finished is a restart's leftover, not a
+				// route failure: nothing to probe, so it is continued directly.
+				const interrupted = onlyLive || !policy.resumeInterrupted || events === undefined
+					? undefined
+					: interruptionFromTail(events, cutoff);
+				if (interrupted !== undefined && resumedInterrupted.get(summary.sessionId) !== interrupted.seq) {
+					await staggerInterrupted();
+					resumedInterrupted.set(summary.sessionId, interrupted.seq);
+					diag({ phase: 'interrupted-continue', session: summary.sessionId, turn: interrupted.turn ?? null });
+					await continueInterrupted(summary.sessionId, interrupted);
+				}
 				// Nothing left to repair: forget what we did to this conversation.
 				acted.delete(summary.sessionId);
 				continue;
@@ -369,13 +394,12 @@ export function apply(ctx, config = {}) {
 	}
 
 	/**
-	 * Read the tail of one Session and decide whether its last turn failed.
+	 * Read the tail of one Session's stored log.
 	 * @param {{sessionId: string}} summary - the Session to inspect.
 	 * @param {number} lookback - most events to read from the end.
-	 * @param {number} cutoff - oldest acceptable failure time.
-	 * @returns {Promise<{provider: string, model: string, failureSeq: number, code: string} | undefined>} the failure facts.
+	 * @returns {Promise<readonly object[] | undefined>} the events, oldest first.
 	 */
-	async function lastFailure(summary, lookback, cutoff) {
+	async function readTail(summary, lookback) {
 		const sessionId = summary.sessionId;
 		let handle;
 		try {
@@ -386,7 +410,7 @@ export function apply(ctx, config = {}) {
 			const length = Math.min(end, Math.max(1, lookback));
 			handle = await ctx.sessionPersistence.open(sessionId, 'read', { signal: lifetime.signal });
 			const { events } = await handle.read(end - length, length, { signal: lifetime.signal });
-			return failureFromTail(events, sessionId, cutoff);
+			return events;
 		} catch (error) {
 			// A Session that moved to a newer format, or a torn log, is skipped:
 			// one unreadable log must not stop the scan.
@@ -394,6 +418,51 @@ export function apply(ctx, config = {}) {
 			return undefined;
 		} finally {
 			await handle?.close();
+		}
+	}
+
+	/**
+	 * Space interrupted continues like route Continues, so a restart that
+	 * orphaned many turns does not start them all in one burst.
+	 * @returns {Promise<void>} when the wait is over.
+	 */
+	async function staggerInterrupted() {
+		if (policy.resumeIntervalMs <= 0) return;
+		const now = Date.now();
+		const wait = lastInterruptedAt === 0 ? 0 : lastInterruptedAt + policy.resumeIntervalMs - now;
+		lastInterruptedAt = now + Math.max(0, wait);
+		if (wait <= 0) return;
+		await new Promise((resolve) => {
+			const timer = setTimeout(resolve, wait);
+			timer.unref?.();
+		});
+	}
+
+	/**
+	 * Continue one turn the Harness never finished.
+	 *
+	 * The controller's empty Continue is not available here: its eligibility
+	 * rule accepts only a retryable failure, and a crash-orphaned turn ends as
+	 * `interrupted` or not at all. A short user message is what the person would
+	 * have typed, and it starts a normal turn on the Session's own preset.
+	 * @param {string} sessionId - the Session to continue.
+	 * @param {{seq: number, turn?: number}} interrupted - the interruption facts.
+	 * @returns {Promise<void>} when this continuation settled.
+	 */
+	async function continueInterrupted(sessionId, interrupted) {
+		try {
+			await ctx.sessionController.prompt({
+				sessionId,
+				requestId: randomUUID(),
+				mode: 'queue',
+				content: [{ type: 'text', text: policy.interruptedText }]
+			}, lifetime.signal);
+			ctx.logger.info(
+				`request-resume: continued ${sessionId} after its interrupted turn ${interrupted.turn ?? '?'}`
+			);
+		} catch (error) {
+			// Archive, a live Agent, or a missing preset: nothing to repair here.
+			ctx.logger.info(`request-resume: did not continue interrupted ${sessionId}: ${describe(error)}`);
 		}
 	}
 

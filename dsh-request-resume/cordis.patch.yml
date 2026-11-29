@@ -58,6 +58,11 @@
         # Look for conversations left failed by an earlier run: a sweep at
         # startup over the last `sweepDays`, at most `sweepMaxSessions` logs.
         sweepOnStart: true
+        # A turn a restart orphaned is resumed too. Its own Continue rule only
+        # accepts a retryable failure, so this sends the short message below as
+        # a real prompt, on the Session's own preset.
+        resumeInterrupted: true
+        interruptedText: The Harness restarted during this turn. Continue from where you stopped.
         sweepDays: 3
         sweepMaxSessions: 200
         # Reading a log costs its full decode, so the scan also has a time

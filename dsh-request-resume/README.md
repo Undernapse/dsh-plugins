@@ -10,6 +10,10 @@ by their `provider` and `model`, keeps one availability probe per route, and
 when that route answers again it presses Continue on every conversation waiting
 on it. Fifty chats stuck on one dead route cost one probe and recover together.
 
+It also resumes turns a restart orphaned. Those never failed, so no probe is
+needed and the Continue rule does not apply; they are continued with a short
+message instead.
+
 ## How it works
 
 1. **Notice.** A turn ending with a retryable failure (`TIMEOUT`, `TRANSPORT`,
@@ -75,6 +79,15 @@ A look is cheap by design:
 When a failure is found, its route joins the normal probe loop, so a chat that
 failed while the plugin was not watching is still resumed.
 
+A restart orphans a turn without any failure: the process stops, and the log
+either has no ending at all or is closed afterwards as `interrupted`. The
+controller offers no Continue for that, because its rule accepts only a
+retryable failure. The startup sweep therefore sends `interruptedText` as a
+normal user message — what the person would have typed — on the Session's own
+preset, spaced by `resumeIntervalMs`. Every other ending was a decision and is
+never resumed: a completed turn, a cancellation, a blocked turn, or a fork.
+Set `resumeInterrupted: false` to leave interrupted turns alone.
+
 At startup one deeper pass runs first: it reaches back `sweepDays` (3 days),
 reads up to `sweepLookbackEvents` events from each log so a Session with no live
 Agent still has its request header in view, and is bounded by
@@ -104,6 +117,8 @@ replaces the whole `config` map, so restate the keys you need.
 | `maxResumesPerSession` | `2` | Continues one conversation may receive inside the window. |
 | `sessionResumeWindowMs` | `3600000` | Window for that count. `0` never expires it. |
 | `sweepOnStart` | `true` | Look for conversations left failed by an earlier run. |
+| `resumeInterrupted` | `true` | Also continue turns a restart orphaned. |
+| `interruptedText` | `The Harness restarted during this turn. Continue from where you stopped.` | Message that continues an interrupted turn. |
 | `sweepDays` | `3` | How old such a failure may be. |
 | `rescanIntervalMs` | `30000` | How often to look for new failures. `0` disables the timer. |
 | `recentActiveMs` | `900000` | A timer pass only considers Sessions that moved inside this window. |
