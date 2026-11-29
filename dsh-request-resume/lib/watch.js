@@ -65,6 +65,14 @@ export const DEFAULTS = Object.freeze({
 	sessionResumeWindowMs: 3600000,
 	sweepOnStart: true,
 	diagnosticsFile: '',
+	// How often the watchdog looks for new failures, and how far back a
+	// conversation found by that periodic look may have failed.
+	rescanIntervalMs: 30000,
+	recentActiveMs: 900000,
+	// Events read from the end of a log: only the last few for the periodic
+	// look, more at startup so a cold Session's route is still in the window.
+	tailEvents: 6,
+	sweepLookbackEvents: 300,
 	sweepDays: 3,
 	sweepMaxSessions: 200,
 	sweepMaxMs: 15000
@@ -146,6 +154,10 @@ export function resolveConfig(config = {}) {
 	}
 	return Object.freeze({
 		resumeCodes: Object.freeze(codes(merged.resumeCodes, 'resumeCodes')),
+		rescanIntervalMs: count(merged.rescanIntervalMs, 'rescanIntervalMs'),
+		recentActiveMs: positive(merged.recentActiveMs, 'recentActiveMs'),
+		tailEvents: positive(merged.tailEvents, 'tailEvents'),
+		sweepLookbackEvents: positive(merged.sweepLookbackEvents, 'sweepLookbackEvents'),
 		initialProbeDelayMs,
 		maxProbeDelayMs,
 		maxProbeWaitMs: count(merged.maxProbeWaitMs, 'maxProbeWaitMs'),

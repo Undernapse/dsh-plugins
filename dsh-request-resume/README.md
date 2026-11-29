@@ -52,17 +52,37 @@ entries. When a route's budget runs out — `maxProbes` or `maxProbeWaitMs` — 
 watch stops and its conversations keep their failed turn, exactly as without the
 plugin.
 
-## Earlier runs
+## Looking for failures on a timer
 
-At startup the plugin looks for conversations that were left failed by an
-earlier run: the last turn of each Session within `sweepDays`, up to
-`sweepMaxSessions` sessions, skipping subagent children. A route that is healthy
-again is continued immediately; a route that is still down joins the normal
-probe loop. Set `sweepOnStart: false` to watch only failures that happen while
-the application is running.
+Live turns are noticed as they fail. To catch the ones a live listener can miss —
+a failure during a plugin reload, or one that happened just before it loaded —
+the plugin also looks around on a timer: every `rescanIntervalMs` (30 seconds by
+default; `0` disables it).
 
-The sweep needs a Session query backend (`ctx.sessionQuery`, mounted by
-`@deepseek-ai/dsh-session-query-sqlite`) and simply does nothing without one.
+A look is cheap by design:
+
+- **Recently active only.** A Session counts when the controller reports it
+  moved inside `recentActiveMs` (15 minutes) and is not mid-turn. A conversation
+  that has not moved cannot hold a new failure.
+- **Only the last few events.** The plugin reads the tail of the log —
+  `tailEvents` events, six by default — and decides from the last `turn/end` it
+  finds there. It never walks a whole log.
+- **Once per movement.** Each Session is remembered by its last activity stamp,
+  so a chat that has not changed is not read again on the next pass. A failed
+  Conversation is attempted once per failure, so a refused Continue is not
+  retried every 30 seconds.
+
+When a failure is found, its route joins the normal probe loop, so a chat that
+failed while the plugin was not watching is still resumed.
+
+At startup one deeper pass runs first: it reaches back `sweepDays` (3 days),
+reads up to `sweepLookbackEvents` events from each log so a Session with no live
+Agent still has its request header in view, and is bounded by
+`sweepMaxSessions` and `sweepMaxMs`. A route that is healthy again is continued
+immediately. Set `sweepOnStart: false` to start with a clean slate.
+
+Both passes read stored logs through `ctx.sessionPersistence` and list Sessions
+through the Session controller, so no extra query backend is needed.
 
 ## Configuration
 
@@ -85,8 +105,12 @@ replaces the whole `config` map, so restate the keys you need.
 | `sessionResumeWindowMs` | `3600000` | Window for that count. `0` never expires it. |
 | `sweepOnStart` | `true` | Look for conversations left failed by an earlier run. |
 | `sweepDays` | `3` | How old such a failure may be. |
-| `sweepMaxSessions` | `200` | Most Session logs the sweep reads. |
-| `sweepMaxMs` | `15000` | Time budget for the sweep; reading a log costs its full decode. |
+| `rescanIntervalMs` | `30000` | How often to look for new failures. `0` disables the timer. |
+| `recentActiveMs` | `900000` | A timer pass only considers Sessions that moved inside this window. |
+| `tailEvents` | `6` | Events read from the end of a log during a timer pass. |
+| `sweepLookbackEvents` | `300` | Events read from the end of a log at startup. |
+| `sweepMaxSessions` | `200` | Most Session logs one pass reads. |
+| `sweepMaxMs` | `15000` | Time budget for one pass. |
 | `diagnosticsFile` | empty | Path for a JSON-lines trace of what the plugin did. Empty disables it. |
 
 A longer outage recovery, with a tighter request cap:
@@ -104,16 +128,18 @@ A longer outage recovery, with a tighter request cap:
 ## Where it hooks in
 
 - `session/event` for `turn/end`, on the Host, so every live Session is covered
-  whether or not its chat is open.
+  whether or not its chat is open, and a timer for the tail-scan above.
 - `ctx.llm.stream()` for the probe: a provider-neutral one-shot request that
   never reaches a Session log and never becomes a message.
 - `ctx.sessionController.prompt()` for the Continue, the same call the interface
   makes, so eligibility and Agent resume stay owned by that controller.
 
-For the sweep it reads each Session's record list (`listEvents`) rather than its
-semantic search (`filterEvents`): `turn/end` and `request/header` carry no text,
-so a text search never returns them and a sweep built on it silently finds
-nothing.
+For a stored log it reads through `SessionPersistence.open(id, 'read')` and
+`SessionHandle.read(offset, length)` with an offset pinned to the tail, rather
+than replaying the log: only the last few events are examined. It deliberately
+does not use the query service's `filterEvents`, which returns only semantic
+documents — `turn/end` and `request/header` carry no text, so a text search
+never returns them and a scan built on it silently finds nothing.
 
 The plugin declares `llm`, `sessionController`, and `sessions` as required
 services, so it stays inactive in a profile that has no Session controller

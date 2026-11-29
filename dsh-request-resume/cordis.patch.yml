@@ -43,7 +43,19 @@
         # failures it found, which route it probed, and which continues were
         # accepted or refused. Empty disables it.
         diagnosticsFile: ''
-        # Look for conversations left failed by an earlier run: a swap sweep at
+        # How often to look for failures. A pass reads only Sessions whose log
+        # changed since the previous pass, so 30 seconds stays cheap on a large
+        # archive; 0 turns the periodic look off.
+        rescanIntervalMs: 30000
+        # How far back a failure found by the periodic look may be. Recent
+        # activity is what makes a conversation worth another attempt.
+        recentActiveMs: 900000
+        # Events read from the end of a log. The periodic look reads only the
+        # last few, enough to see the failing turn; the startup sweep reads more
+        # so a Session with no live Agent still has its request header in view.
+        tailEvents: 6
+        sweepLookbackEvents: 300
+        # Look for conversations left failed by an earlier run: a sweep at
         # startup over the last `sweepDays`, at most `sweepMaxSessions` logs.
         sweepOnStart: true
         sweepDays: 3

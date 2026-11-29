@@ -32,7 +32,6 @@ import {
 	isResumable,
 	probeDelay,
 	resolveConfig,
-	routeKey,
 	watchLimit
 } from './lib/watch.js';
 
@@ -40,11 +39,11 @@ import {
 export const name = 'request-resume';
 
 /**
- * The services this plugin cannot work without: the route registry to probe,
- * the live-event feed to notice failures, and the Session controller whose
- * Continue path does the resuming.
+ * The services this plugin cannot work without: the model routes to probe, the
+ * Agent registry that names a live Session's route, the stored-log reader that
+ * supplies a Session's tail, and the controller whose Continue does the resuming.
  */
-export const inject = ['llm', 'sessionController', 'sessions'];
+export const inject = ['agents', 'llm', 'sessionController', 'sessionPersistence'];
 
 /** Render a failure code for a log line. */
 function codeOf(failure) {
@@ -83,6 +82,11 @@ export function apply(ctx, config = {}) {
 	diag({ phase: 'apply', sweepOnStart: policy.sweepOnStart, codes: policy.resumeCodes });
 	const pending = new Pending();
 	const continues = new Continues(policy);
+	/** Last activity stamp seen per Session, so a pass reads only what moved. */
+	const inspected = new Map();
+	/** The failure seq already acted on per Session, so it is attempted once. */
+	const acted = new Map();
+	let scanning = false;
 	/** @type {Map<string, {provider: string, model: string, timer: ReturnType<typeof setTimeout> | undefined, probes: number, startedAt: number, controller: AbortController | undefined}>} */
 	const runs = new Map();
 	const lifetime = new AbortController();
@@ -90,6 +94,8 @@ export function apply(ctx, config = {}) {
 	ctx.effect(() => () => {
 		lifetime.abort();
 		continues.clear();
+		inspected.clear();
+		acted.clear();
 		for (const run of runs.values()) {
 			if (run.timer !== undefined) clearTimeout(run.timer);
 			run.controller?.abort();
@@ -294,6 +300,8 @@ export function apply(ctx, config = {}) {
 		}
 		const route = routeOf(session.requestHeader()?.config);
 		if (route === undefined) return;
+		// A pass must not attempt the same failure again.
+		acted.set(session.id, event.seq);
 		const { key, isNewRoute } = pending.record({
 			sessionId: session.id,
 			provider: route.provider,
@@ -309,41 +317,51 @@ export function apply(ctx, config = {}) {
 	});
 
 	/**
-	 * Find conversations that failed before this process started.
+	 * Look for conversations whose last turn failed.
 	 *
-	 * Only the last turn of a Session matters, and only a recent one: an old
-	 * failure is either already continued or no longer wanted. The query
-	 * service is optional, so a profile without it simply sweeps nothing.
-	 * @returns {Promise<void>} when the sweep settled.
+	 * A pass lists Session summaries, then reads a bounded tail of each Session
+	 * that moved since the previous pass. Nothing walks a whole log, and a
+	 * conversation that has not changed is never read twice: that is what makes
+	 * a 30-second watchdog affordable on a large archive.
+	 * @param {{lookback: number, cutoff: number, onlyLive: boolean}} options - how far back to look and how deep to read.
+	 * @returns {Promise<void>} when the pass settled.
 	 */
-	async function sweep(query) {
-		diag({ phase: 'sweep-start' });
-		const cutoff = Date.now() - policy.sweepDays * 86400000;
-		let seen = 0;
-		const listed = await query.listSessions(lifetime.signal);
-		diag({ phase: 'sweep-listed', count: listed.length });
-		// Reading a log costs its full decode, so the scan is bounded by count and
-		// by time: a large corpus must not turn startup into a long I/O burst.
+	async function scan({ lookback, cutoff, onlyLive }) {
+		const listed = await ctx.sessionController.list({}, lifetime.signal);
+		const summaries = listed.items ?? [];
+		diag({ phase: 'scan', onlyLive, listed: summaries.length, lookback });
 		const startedAt = Date.now();
-		for (const record of listed) {
+		let read = 0;
+		for (const summary of summaries) {
 			if (lifetime.signal.aborted) return;
 			// A subagent child is not a conversation the user can continue.
-			if (record.header.origin === 'subagent') continue;
-			if (seen >= policy.sweepMaxSessions) break;
-			if (Date.now() - startedAt >= policy.sweepMaxMs) {
-				ctx.logger.info(`request-resume: sweep stopped after ${seen} sessions (${policy.sweepMaxMs} ms)`);
+			if (summary.origin === 'subagent' || summary.blank) continue;
+			// A running turn has no final failure yet; it is reconsidered once idle.
+			if (summary.running) continue;
+			if (onlyLive && !summary.agentAvailable) continue;
+			// "Recently active": the Session itself says when it last moved.
+			if (summary.updatedAt < cutoff) continue;
+			if (inspected.get(summary.sessionId) === summary.updatedAt) continue;
+			if (read >= policy.sweepMaxSessions || Date.now() - startedAt >= policy.sweepMaxMs) {
+				ctx.logger.info(`request-resume: scan stopped after ${read} Sessions (${policy.sweepMaxMs} ms)`);
 				break;
 			}
-			// A cold Session created before the window cannot hold a failure from
-			// inside it; a live one is still worth reading.
-			if (!record.live && record.header.createdAt < cutoff) continue;
-			seen += 1;
-			const failed = await lastFailure(query, record.header.id, cutoff);
-			diag({ phase: 'candidate', session: record.header.id, failed: failed ?? null });
-			if (failed === undefined) continue;
-			const { key, isNewRoute } = pending.record({ ...failed, sessionId: record.header.id, since: Date.now() });
+			read += 1;
+			const failed = await lastFailure(summary, lookback, cutoff);
+			inspected.set(summary.sessionId, summary.updatedAt);
+			diag({ phase: 'candidate', session: summary.sessionId, failed: failed ?? null });
+			if (failed === undefined) {
+				// Nothing left to repair: forget what we did to this conversation.
+				acted.delete(summary.sessionId);
+				continue;
+			}
+			// One conversation, one attempt per failure: a refused Continue must
+			// not be retried on every pass.
+			if (acted.get(summary.sessionId) === failed.failureSeq) continue;
+			acted.set(summary.sessionId, failed.failureSeq);
+			const { key, isNewRoute } = pending.record({ ...failed, sessionId: summary.sessionId, since: Date.now() });
 			ctx.logger.info(
-				`request-resume: ${record.header.id} was left failed on ${failed.provider}/${failed.model} `
+				`request-resume: ${summary.sessionId} is failed on ${failed.provider}/${failed.model} `
 				+ `(${failed.code}); ${pending.size(key)} waiting on that route`
 			);
 			if (isNewRoute) ensureRun(key, failed.provider, failed.model);
@@ -351,45 +369,77 @@ export function apply(ctx, config = {}) {
 	}
 
 	/**
-	 * Read a Session's last turn ending and the route it used.
-	 * @param {import('@deepseek-ai/dsh-session-query').SessionQuery} query - query service.
-	 * @param {string} sessionId - the Session.
+	 * Read the tail of one Session and decide whether its last turn failed.
+	 * @param {{sessionId: string}} summary - the Session to inspect.
+	 * @param {number} lookback - most events to read from the end.
 	 * @param {number} cutoff - oldest acceptable failure time.
 	 * @returns {Promise<{provider: string, model: string, failureSeq: number, code: string} | undefined>} the failure facts.
 	 */
-	async function lastFailure(query, sessionId, cutoff) {
+	async function lastFailure(summary, lookback, cutoff) {
+		const sessionId = summary.sessionId;
+		let handle;
 		try {
-			// Structural events (turn/end, request/header) carry no text, so they
-			// never appear in `filterEvents`; the record list is the only view
-			// that sees them.
-			const records = await query.listEvents(sessionId);
-			const ending = records.findLast(record => record.type === 'turn/end');
-			if (ending === undefined || ending.time < cutoff) return undefined;
-			const turn = await query.readEvent({ sessionId, seq: ending.seq });
-			const reason = turn.target.data?.reason;
-			if (reason?.kind !== 'error' || !isResumable(policy, reason.error)) return undefined;
-			// The header of the request that failed, not of any later one.
-			const header = records.findLast(record => record.type === 'request/header' && record.seq < ending.seq);
-			if (header === undefined) return undefined;
-			const request = await query.readEvent({ sessionId, seq: header.seq });
-			const route = routeOf(request.target.data?.header?.config);
-			if (route === undefined) return undefined;
-			return { ...route, failureSeq: ending.seq, code: codeOf(reason.error) };
+			const stat = await ctx.sessionPersistence.stat(sessionId, { signal: lifetime.signal });
+			if (stat === undefined || stat.formatStatus === 'migration-required') return undefined;
+			const end = stat.eventCount;
+			if (end === undefined || end <= 0) return undefined;
+			const length = Math.min(end, Math.max(1, lookback));
+			handle = await ctx.sessionPersistence.open(sessionId, 'read', { signal: lifetime.signal });
+			const { events } = await handle.read(end - length, length, { signal: lifetime.signal });
+			return failureFromTail(events, sessionId, cutoff);
 		} catch (error) {
 			// A Session that moved to a newer format, or a torn log, is skipped:
-			// one unreadable log must not stop the sweep.
+			// one unreadable log must not stop the scan.
 			ctx.logger.warn(`request-resume: could not inspect ${sessionId}: ${describe(error)}`);
 			return undefined;
+		} finally {
+			await handle?.close();
 		}
 	}
 
-	// The query service is optional: this callback simply never runs in a
-	// profile without a query backend, and the live watcher still works.
+	/**
+	 * Decide whether the tail of a log ends in a failure worth continuing.
+	 *
+	 * The decision uses the last few events only; the route comes from the live
+	 * Agent when there is one, so a running Session needs no header lookup.
+	 * @param {readonly object[]} events - the tail, oldest first.
+	 * @param {string} sessionId - the Session.
+	 * @param {number} cutoff - oldest acceptable failure time.
+	 * @returns {{provider: string, model: string, failureSeq: number, code: string} | undefined} the failure facts.
+	 */
+	function failureFromTail(events, sessionId, cutoff) {
+		const ending = events.findLast(event => event.type === 'turn/end');
+		if (ending === undefined || ending.time < cutoff) return undefined;
+		const reason = ending.data?.reason;
+		if (reason?.kind !== 'error' || !isResumable(policy, reason.error)) return undefined;
+		const route = routeOf(ctx.agents.get(sessionId)?.session.requestHeader()?.config)
+			?? routeOf(events.findLast(event => event.type === 'request/header' && event.seq < ending.seq)?.data?.header?.config);
+		if (route === undefined) return undefined;
+		return { ...route, failureSeq: ending.seq, code: codeOf(reason.error) };
+	}
+
+	/**
+	 * Run one pass, skipping it when the previous pass is still reading.
+	 * @param {object} options - pass options.
+	 * @returns {void}
+	 */
+	function pass(options) {
+		if (scanning) return;
+		scanning = true;
+		void scan(options)
+			.catch((error) => { ctx.logger.warn(`request-resume: scan failed: ${describe(error)}`); })
+			.finally(() => { scanning = false; });
+	}
+
 	if (policy.sweepOnStart) {
-		ctx.inject(['sessionQuery'], (scoped) => {
-			void sweep(scoped.sessionQuery).catch((error) => {
-				ctx.logger.warn(`request-resume: startup sweep failed: ${describe(error)}`);
-			});
-		});
+		pass({ lookback: policy.sweepLookbackEvents, cutoff: Date.now() - policy.sweepDays * 86400000, onlyLive: false });
+	}
+	if (policy.rescanIntervalMs > 0) {
+		const timer = setInterval(() => {
+			pass({ lookback: policy.tailEvents, cutoff: Date.now() - policy.recentActiveMs, onlyLive: true });
+		}, policy.rescanIntervalMs);
+		// Watching must never hold the process open.
+		timer.unref?.();
+		ctx.effect(() => () => clearInterval(timer));
 	}
 }
