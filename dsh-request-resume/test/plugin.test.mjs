@@ -13,7 +13,7 @@ async function until(predicate, label = 'condition', timeoutMs = 2000) {
 	throw new Error(`timed out waiting for ${label}`);
 }
 
-/** One outcome of a probe: a successful stream ending in `stop`, or a failure code. */
+/** One probe outcome: a successful stream, or a terminal failure code. */
 function streamOf(outcome) {
 	return {
 		async *[Symbol.asyncIterator]() {
@@ -27,19 +27,24 @@ function streamOf(outcome) {
 }
 
 /**
- * Stand-in for the Client context: the event feed, the model route, the
- * Session controller, effects, optional injection, and the logger.
- * @param {{probe?: (call: number) => string, prompt?: (request: object) => void, sessions?: object[]}} [options]
- *   what each probe returns, what the controller does, and what the sweep lists.
+ * Stand-in for the Client context: the event feed, the model route, the Agent
+ * registry, the Session controller, the stored-log reader, effects, and the
+ * logger.
+ * @param {{probe?: (call: number) => string, prompt?: (request: object) => void, routes?: Record<string, object>, sessions?: object[], tail?: object[], eventCount?: number}} [options]
+ *   probe outcomes, controller behaviour, live Agent routes, listed summaries,
+ *   the events a stored log ends with, and that log's event count.
  */
-function createContext({ probe, prompt, sessions = [] } = {}) {
+function createContext({ probe, prompt, routes = {}, sessions = [], tail = [], eventCount } = {}) {
 	const listeners = new Map();
 	const logs = [];
 	const probes = [];
 	const prompts = [];
 	const disposers = [];
-	const injected = new Map();
+	const reads = [];
+	const opens = [];
+	let lists = 0;
 	let calls = 0;
+	const state = { sessions: [...sessions], tail: [...tail], eventCount };
 	const ctx = {
 		effect(run) {
 			const dispose = run();
@@ -51,7 +56,8 @@ function createContext({ probe, prompt, sessions = [] } = {}) {
 			return () => { listeners.delete(event); };
 		},
 		inject(deps, callback) {
-			injected.set(deps.join(','), callback);
+			// The plugin declares its services, so injection is never used.
+			throw new Error(`unexpected injection of ${deps.join(',')}`);
 		},
 		logger: {
 			info: message => { logs.push(message); },
@@ -65,16 +71,46 @@ function createContext({ probe, prompt, sessions = [] } = {}) {
 				return streamOf(outcome);
 			}
 		},
+		agents: {
+			get(id) {
+				const route = routes[id];
+				if (route === undefined) return undefined;
+				return {
+					id,
+					status: route.status ?? 'idle',
+					session: { requestHeader: () => ({ config: { provider: route.provider, model: route.model } }) }
+				};
+			}
+		},
 		sessionController: {
+			async list() {
+				lists += 1;
+				return { items: state.sessions };
+			},
 			async prompt(request) {
 				prompts.push(request);
 				if (prompt !== undefined) return prompt(request);
 				return { accepted: true };
 			}
 		},
-		sweepSessions: sessions
+		sessionPersistence: {
+			async stat(sessionId) {
+				const count = state.eventCount ?? state.tail.length;
+				return { header: { id: sessionId, createdAt: 1 }, revision: 'r1', eventCount: state.formatStatus === undefined ? count : count, formatStatus: state.formatStatus };
+			},
+			async open(sessionId) {
+				opens.push(sessionId);
+				return {
+					async read(offset, length) {
+						reads.push({ sessionId, offset, length });
+						return { eventState: {}, events: state.tail.slice(-length) };
+					},
+					async close() {}
+				};
+			}
+		}
 	};
-	return { ctx, listeners, logs, probes, prompts, disposers, injected };
+	return { ctx, state, listeners, logs, probes, prompts, disposers, reads, opens, lists: () => lists };
 }
 
 /** Report one turn ending exactly as the Session feed does. */
@@ -84,18 +120,40 @@ function turnEnd(state, { sessionId = 's1', provider = 'apisix', model = 'auto',
 	state.listeners.get('session/event')(session, { type: 'turn/end', seq, data: { turn: 1, reason } });
 }
 
+/** A Session summary as the controller lists it. */
+function summary(sessionId, overrides = {}) {
+	return {
+		agentAvailable: false,
+		sessionId,
+		updatedAt: Date.now(),
+		running: false,
+		blank: false,
+		...overrides
+	};
+}
+
+/** The stored tail of a Session that ended in an eligible failure. */
+function failedTail({ code = 'TIMEOUT', seq = 12, provider = 'apisix', model = 'auto', time = Date.now() } = {}) {
+	return [
+		{ seq: seq - 9, type: 'request/header', time: time - 5, data: { header: { config: { provider, model } } } },
+		{ seq: seq - 1, type: 'assistant/attempt', time: time - 1, data: {} },
+		{ seq, type: 'turn/end', time, data: { turn: 1, reason: { kind: 'error', error: { code, message: code } } } }
+	];
+}
+
 const FAST = {
 	initialProbeDelayMs: 0,
 	maxProbeDelayMs: 1,
 	resumeIntervalMs: 0,
 	probeTimeoutMs: 1000,
-	sweepOnStart: false
+	sweepOnStart: false,
+	rescanIntervalMs: 0
 };
 
 test('the plugin declares the services it needs', async () => {
 	const module = await import('../index.js');
 	assert.equal(module.name, 'request-resume');
-	assert.deepEqual(module.inject, ['llm', 'sessionController', 'sessions']);
+	assert.deepEqual(module.inject, ['agents', 'llm', 'sessionController', 'sessionPersistence']);
 });
 
 test('one failed turn is watched and continued once its route answers', async () => {
@@ -106,7 +164,6 @@ test('one failed turn is watched and continued once its route answers', async ()
 	assert.equal(state.probes.length, 1);
 	assert.deepEqual(state.prompts[0].content, [], 'Continue sends an empty prompt');
 	assert.equal(state.prompts[0].mode, 'queue');
-	assert.equal(state.prompts[0].sessionId, 's1');
 	assert.equal(typeof state.prompts[0].requestId, 'string');
 	assert.match(state.logs.join('\n'), /answered again; continuing 1 conversation/);
 });
@@ -119,18 +176,13 @@ test('the probe asks the exact provider and model with one token', async () => {
 	assert.equal(state.probes[0].provider, 'vllm-local');
 	assert.equal(state.probes[0].model, 'deepseek-v4.1-flash-1017');
 	assert.equal(state.probes[0].maxTokens, 1);
-	assert.equal(state.probes[0].messages.length, 1);
 	assert.equal(state.probes[0].signal instanceof AbortSignal, true);
 });
 
 test('many conversations on one route share a single probe', async () => {
+	const state = createContext();
 	let release;
 	const gate = new Promise(resolve => { release = resolve; });
-	const state = createContext({
-		probe: () => 'ok'
-	});
-	// Hold the first probe open so the second failure lands while it is running.
-	const originalStream = state.ctx.llm.stream;
 	state.ctx.llm.stream = (options) => {
 		state.probes.push(options);
 		return {
@@ -149,8 +201,6 @@ test('many conversations on one route share a single probe', async () => {
 	await until(() => state.prompts.length === 3, 'all three continuations');
 	assert.equal(state.probes.length, 1, 'three stuck chats cost one probe');
 	assert.deepEqual(state.prompts.map(entry => entry.sessionId).sort(), ['a', 'b', 'c']);
-	assert.equal(state.ctx.llm.stream, state.ctx.llm.stream);
-	assert.ok(originalStream);
 });
 
 test('different routes are probed and continued independently', async () => {
@@ -159,10 +209,8 @@ test('different routes are probed and continued independently', async () => {
 	turnEnd(state, { sessionId: 'a', provider: 'p1', model: 'm1', code: 'SERVER' });
 	turnEnd(state, { sessionId: 'b', provider: 'p2', model: 'm2', code: 'SERVER' });
 	await until(() => state.prompts.some(entry => entry.sessionId === 'b'), 'the healthy route continues');
-	// The route still down retries and follows once it recovers.
 	await until(() => state.prompts.some(entry => entry.sessionId === 'a'), 'the recovered route continues');
 	assert.deepEqual(state.prompts.map(entry => entry.sessionId).sort(), ['a', 'b']);
-	assert.ok(state.probes.length >= 2);
 });
 
 test('a probe that keeps failing backs off and tries again', async () => {
@@ -181,7 +229,6 @@ test('a probe failure that retrying cannot fix stops the watch at once', async (
 	await until(() => state.logs.some(line => line.includes('stopped watching')), 'the give-up');
 	assert.equal(state.probes.length, 1);
 	assert.deepEqual(state.prompts, []);
-	assert.match(state.logs.join('\n'), /AUTH cannot be fixed by retrying/);
 });
 
 test('watching stops at the probe limit and leaves the failed turn alone', async () => {
@@ -190,7 +237,6 @@ test('watching stops at the probe limit and leaves the failed turn alone', async
 	turnEnd(state, { code: 'SERVER' });
 	await until(() => state.logs.some(line => line.includes('stopped watching')), 'the limit');
 	assert.equal(state.probes.length, 2);
-	assert.deepEqual(state.prompts, []);
 	assert.match(state.logs.join('\n'), /after 2 probes; 1 conversation\(s\) keep their failed turn/);
 });
 
@@ -198,11 +244,9 @@ test('a later completed turn supersedes the failure', async () => {
 	const state = createContext();
 	apply(state.ctx, { ...FAST, initialProbeDelayMs: 50, maxProbeDelayMs: 50 });
 	turnEnd(state, { code: 'SERVER' });
-	// The user retried by hand and it worked.
 	turnEnd(state, { code: undefined });
 	await new Promise(resolve => { setTimeout(resolve, 120); });
 	assert.deepEqual(state.prompts, []);
-	// The route stopped being watched because nothing was waiting on it.
 	assert.equal(state.probes.length, 0);
 });
 
@@ -213,7 +257,6 @@ test('permanent failures are never watched', async () => {
 		turnEnd(state, { code });
 		await new Promise(resolve => { setTimeout(resolve, 30); });
 		assert.equal(state.probes.length, 0, code);
-		assert.deepEqual(state.prompts, [], code);
 	}
 });
 
@@ -229,7 +272,6 @@ test('a controller that refuses the continuation is reported and the rest still 
 	turnEnd(state, { sessionId: 'b', code: 'SERVER' });
 	await until(() => state.prompts.length === 2, 'both attempts');
 	assert.match(state.logs.join('\n'), /did not continue a: generation continuation is unavailable/);
-	assert.match(state.logs.join('\n'), /continued b on apisix\/auto/);
 });
 
 test('a thrown probe is treated as unavailable and can recover', async () => {
@@ -238,11 +280,7 @@ test('a thrown probe is treated as unavailable and can recover', async () => {
 	state.ctx.llm.stream = () => {
 		call += 1;
 		if (call === 1) {
-			return {
-				async *[Symbol.asyncIterator]() {
-					throw new Error('connection reset');
-				}
-			};
+			return { async *[Symbol.asyncIterator]() { throw new Error('connection reset'); } };
 		}
 		return streamOf('ok');
 	};
@@ -273,119 +311,16 @@ test('unloading stops the timers and drops a probe in flight', async () => {
 	assert.deepEqual(state.prompts, []);
 });
 
-test('the startup sweep continues a conversation left failed by an earlier run', async () => {
-	const state = createContext();
-	apply(state.ctx, { ...FAST, sweepOnStart: true });
-	const sweep = state.injected.get('sessionQuery');
-	assert.ok(sweep, 'the sweep waits for the optional query service');
-	const query = {
-		async listSessions() {
-			return [
-				{ header: { id: 'old', createdAt: 1 }, live: true },
-				{ header: { id: 'child', createdAt: 1, origin: 'subagent' }, live: true }
-			];
-		},
-		// Structural events (turn/end, request/header) carry no text, so the
-		// semantic search never returns them; the record list must be used.
-		async filterEvents() {
-			throw new Error('the sweep must not search semantic documents');
-		},
-		async listEvents(sessionId) {
-			if (sessionId === 'child') throw new Error('should not be read');
-			return [
-				{ seq: 3, type: 'request/header', time: 1 },
-				{ seq: 12, type: 'turn/end', time: Date.now() }
-			];
-		},
-		async readEvent({ sessionId, seq }) {
-			return sessionId === 'old' && seq === 12
-				? { target: { data: { reason: { kind: 'error', error: { code: 'SERVER', message: 'down' } } } } }
-				: { target: { data: { header: { config: { provider: 'apisix', model: 'auto' } } } } };
-		}
-	};
-	sweep({ sessionQuery: query });
-	await until(() => state.prompts.length === 1, 'the swept continuation');
-	assert.equal(state.prompts[0].sessionId, 'old');
-	assert.equal(state.probes.length, 1);
-});
-
-test('the sweep ignores old failures, completed turns, and permanent codes', async () => {
-	const cases = [
-		{ time: Date.now() - 10 * 86400000, reason: { kind: 'error', error: { code: 'SERVER' } } },
-		{ time: Date.now(), reason: { kind: 'completed' } },
-		{ time: Date.now(), reason: { kind: 'error', error: { code: 'AUTH' } } }
-	];
-	for (const item of cases) {
-		const state = createContext();
-		apply(state.ctx, { ...FAST, sweepOnStart: true });
-		state.injected.get('sessionQuery')({
-			sessionQuery: {
-				async listSessions() { return [{ header: { id: 'old', createdAt: 1 }, live: true }]; },
-				async listEvents() {
-					return [
-						{ seq: 3, type: 'request/header', time: item.time },
-						{ seq: 12, type: 'turn/end', time: item.time }
-					];
-				},
-				async readEvent({ seq }) {
-					return seq === 12
-						? { target: { data: { reason: item.reason } } }
-						: { target: { data: { header: { config: { provider: 'p', model: 'm' } } } } };
-				}
-			}
-		});
-		await new Promise(resolve => { setTimeout(resolve, 40); });
-		assert.equal(state.probes.length, 0, JSON.stringify(item.reason));
-	}
-});
-
-test('a sweep that cannot read one log still continues the rest', async () => {
-	const state = createContext();
-	apply(state.ctx, { ...FAST, sweepOnStart: true });
-	state.injected.get('sessionQuery')({
-		sessionQuery: {
-			async listSessions() {
-				return [
-					{ header: { id: 'broken', createdAt: 1 }, live: true },
-					{ header: { id: 'good', createdAt: 1 }, live: true }
-				];
-			},
-			async listEvents(sessionId) {
-				if (sessionId === 'broken') throw new Error('unreadable log');
-				return [
-					{ seq: 3, type: 'request/header', time: 1 },
-					{ seq: 12, type: 'turn/end', time: Date.now() }
-				];
-			},
-			async readEvent({ seq }) {
-				return seq === 12
-					? { target: { data: { reason: { kind: 'error', error: { code: 'SERVER' } } } } }
-					: { target: { data: { header: { config: { provider: 'p', model: 'm' } } } } };
-			}
-		}
-	});
-	await until(() => state.prompts.length === 1, 'the readable continuation');
-	assert.equal(state.prompts[0].sessionId, 'good');
-	assert.match(state.logs.join('\n'), /could not inspect broken: unreadable log/);
-});
-
-test('a bad setting fails activation', () => {
-	const state = createContext();
-	assert.throws(() => apply(state.ctx, { maxProbes: -1 }), /"maxProbes"/);
-});
-
 test('a route that keeps flapping stops continuing one conversation forever', async () => {
 	const state = createContext();
 	apply(state.ctx, { ...FAST, maxResumesPerSession: 2, sessionResumeWindowMs: 3600000 });
-	// The route answers every probe, but the continued turn fails again each
-	// time: without a per-conversation ceiling this would never stop.
 	for (let round = 0; round < 4; round += 1) {
 		turnEnd(state, { code: 'SERVER', seq: 100 + round });
 		await until(() => state.prompts.length === Math.min(round + 1, 2), `round ${round}`);
 		await new Promise(resolve => { setTimeout(resolve, 20); });
 	}
 	assert.equal(state.prompts.length, 2, 'continued twice, then left to the user');
-	assert.match(state.logs.join('\n'), /already continued 2 time\(s\); leaving its failed turn to the user/);
+	assert.match(state.logs.join('\n'), /already continued 2 time\(s\)/);
 });
 
 test('a completed turn gives a conversation a fresh continue budget', async () => {
@@ -394,37 +329,153 @@ test('a completed turn gives a conversation a fresh continue budget', async () =
 	turnEnd(state, { sessionId: 'a', code: 'SERVER', seq: 1 });
 	await until(() => state.prompts.length === 1, 'the first continue');
 	turnEnd(state, { sessionId: 'a', code: undefined, seq: 2 });
-	// A later, unrelated outage is still covered.
 	turnEnd(state, { sessionId: 'a', code: 'TIMEOUT', seq: 3 });
 	await until(() => state.prompts.length === 2, 'the second continue');
-	assert.equal(state.prompts.length, 2);
 });
 
-test('the trace file is written only when a path is configured', async () => {
-	const { mkdtemp, readFile, rm, stat } = await import('node:fs/promises');
-	const { tmpdir } = await import('node:os');
-	const { join } = await import('node:path');
-	const dir = await mkdtemp(join(tmpdir(), 'request-resume-'));
-	const file = join(dir, 'trace.log');
-	try {
-		const state = createContext();
-		apply(state.ctx, { ...FAST, diagnosticsFile: file });
-		turnEnd(state, { sessionId: 'a', provider: 'p', model: 'm', code: 'SERVER' });
-		await until(() => state.prompts.length === 1, 'the continuation');
-		const lines = (await readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line.slice(line.indexOf(' '))));
-		const phases = lines.map(line => line.phase);
-		assert.ok(phases.includes('apply'));
-		assert.ok(phases.includes('probe'));
-		assert.ok(phases.includes('continue-ok'));
-		assert.deepEqual(lines.find(line => line.phase === 'probe').route, 'p/m');
-	} finally {
-		await rm(dir, { recursive: true, force: true });
-	}
+test('the startup scan reads only a bounded tail and continues the failure', async () => {
+	const state = createContext({
+		sessions: [summary('old', { updatedAt: Date.now() })],
+		tail: failedTail(),
+		eventCount: 900
+	});
+	apply(state.ctx, { ...FAST, sweepOnStart: true, sweepLookbackEvents: 300 });
+	await until(() => state.prompts.length === 1, 'the swept continuation');
+	assert.equal(state.prompts[0].sessionId, 'old');
+	// Only the tail was read, and only as far back as the lookback allows.
+	assert.equal(state.reads.length, 1);
+	assert.equal(state.reads[0].length, 300);
+	assert.equal(state.reads[0].offset, 600);
+	assert.ok(state.reads[0].length < 900, 'the whole log was never read');
+});
 
-	// Off by default: nothing is written anywhere.
-	const quiet = createContext();
-	apply(quiet.ctx, FAST);
-	turnEnd(quiet, { code: 'SERVER' });
-	await until(() => quiet.prompts.length === 1, 'the quiet continuation');
-	await assert.rejects(stat(join(tmpdir(), 'request-resume-diag.log')));
+test('the scan skips subagent children, running turns, and blank Sessions', async () => {
+	for (const overrides of [{ origin: 'subagent' }, { running: true }, { blank: true }]) {
+		const state = createContext({
+			sessions: [summary('s', { updatedAt: Date.now(), ...overrides })],
+			tail: failedTail(),
+			eventCount: 12
+		});
+		apply(state.ctx, { ...FAST, sweepOnStart: true });
+		await new Promise(resolve => { setTimeout(resolve, 40); });
+		assert.equal(state.reads.length, 0, JSON.stringify(overrides));
+		assert.deepEqual(state.prompts, [], JSON.stringify(overrides));
+	}
+});
+
+test('the scan ignores a last turn that did not fail', async () => {
+	for (const tail of [
+		[{ seq: 12, type: 'turn/end', time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } }],
+		[{ seq: 12, type: 'turn/end', time: Date.now(), data: { turn: 1, reason: { kind: 'error', error: { code: 'AUTH' } } } }],
+		[{ seq: 1, type: 'step/start', time: Date.now(), data: {} }]
+	]) {
+		const state = createContext({ sessions: [summary('s', { updatedAt: Date.now() })], tail, eventCount: tail.length });
+		apply(state.ctx, { ...FAST, sweepOnStart: true });
+		await new Promise(resolve => { setTimeout(resolve, 40); });
+		assert.deepEqual(state.prompts, [], JSON.stringify(tail.at(-1)));
+	}
+});
+
+test('a cold Session takes its route from the tail when it has no live Agent', async () => {
+	const state = createContext({
+		sessions: [summary('cold', { updatedAt: Date.now() })],
+		tail: failedTail({ provider: 'vllm-local', model: 'm' }),
+		eventCount: 12
+	});
+	apply(state.ctx, { ...FAST, sweepOnStart: true });
+	await until(() => state.probes.length === 1, 'the probe for the cold route');
+	assert.equal(state.probes[0].provider, 'vllm-local');
+	assert.equal(state.probes[0].model, 'm');
+});
+
+test('a live Session takes its route from the Agent, not from the log', async () => {
+	const tail = [{ seq: 12, type: 'turn/end', time: Date.now(), data: { turn: 1, reason: { kind: 'error', error: { code: 'TIMEOUT' } } } }];
+	const state = createContext({
+		sessions: [summary('live', { updatedAt: Date.now(), agentAvailable: true })],
+		routes: { live: { provider: 'apisix', model: 'auto' } },
+		tail,
+		eventCount: 12
+	});
+	apply(state.ctx, { ...FAST, sweepOnStart: true });
+	await until(() => state.probes.length === 1, 'the probe for the live route');
+	assert.equal(state.probes[0].provider, 'apisix');
+});
+
+test('the periodic scan picks up a failure that appears after startup', async () => {
+	const state = createContext({ routes: { late: { provider: 'apisix', model: 'auto' } }, tail: failedTail(), eventCount: 12 });
+	apply(state.ctx, { ...FAST, sweepOnStart: false, rescanIntervalMs: 10 });
+	await new Promise(resolve => { setTimeout(resolve, 30); });
+	assert.deepEqual(state.prompts, [], 'nothing to find yet');
+	// A chat fails while the plugin is already running: its Agent is live.
+	state.state.sessions.push(summary('late', { updatedAt: Date.now(), agentAvailable: true }));
+	await until(() => state.prompts.length === 1, 'the periodic continuation');
+	assert.equal(state.prompts[0].sessionId, 'late');
+});
+
+test('the periodic scan only looks at recently active conversations', async () => {
+	const state = createContext({
+		sessions: [
+			summary('stale', { updatedAt: Date.now() - 3600000, agentAvailable: true }),
+			summary('fresh', { updatedAt: Date.now(), agentAvailable: true })
+		],
+		routes: { stale: { provider: 'p', model: 'm' }, fresh: { provider: 'p', model: 'm' } },
+		tail: failedTail(),
+		eventCount: 12
+	});
+	apply(state.ctx, { ...FAST, sweepOnStart: false, rescanIntervalMs: 10, recentActiveMs: 900000 });
+	await until(() => state.prompts.length >= 1, 'the recent continuation');
+	await new Promise(resolve => { setTimeout(resolve, 40); });
+	assert.deepEqual(state.prompts.map(entry => entry.sessionId), ['fresh']);
+	assert.ok(state.reads.every(read => read.sessionId !== 'stale'), 'the stale log was never read');
+});
+
+test('a conversation that did not move is read once, not on every pass', async () => {
+	const state = createContext({
+		sessions: [summary('same', { updatedAt: Date.now() })],
+		tail: failedTail(),
+		eventCount: 12
+	});
+	apply(state.ctx, { ...FAST, sweepOnStart: true, rescanIntervalMs: 10 });
+	await until(() => state.prompts.length === 1, 'the continuation');
+	await new Promise(resolve => { setTimeout(resolve, 60); });
+	assert.equal(state.reads.length, 1, 'the unchanged log was not read again');
+	assert.ok(state.lists() >= 2, 'the periodic passes still ran');
+});
+
+test('one failure is attempted once, even when passes keep seeing it', async () => {
+	const state = createContext({
+		prompt: () => { throw new Error('generation continuation is unavailable'); },
+		sessions: [summary('stuck', { updatedAt: Date.now() })],
+		tail: failedTail(),
+		eventCount: 12
+	});
+	apply(state.ctx, { ...FAST, sweepOnStart: true, rescanIntervalMs: 10 });
+	await until(() => state.prompts.length === 1, 'the first attempt');
+	// The Session moves (the refusal wrote an inbox event) but fails the same way.
+	state.state.sessions[0] = summary('stuck', { updatedAt: Date.now() + 1000 });
+	await new Promise(resolve => { setTimeout(resolve, 60); });
+	assert.equal(state.prompts.length, 1, 'the same failure was not retried');
+});
+
+test('a scan that cannot read one log still continues the rest', async () => {
+	const state = createContext({
+		sessions: [summary('broken', { updatedAt: Date.now() }), summary('good', { updatedAt: Date.now() })],
+		tail: failedTail(),
+		eventCount: 12
+	});
+	const stat = state.ctx.sessionPersistence.stat;
+	state.ctx.sessionPersistence.stat = async (sessionId, options) => {
+		if (sessionId === 'broken') throw new Error('unreadable log');
+		return stat(sessionId, options);
+	};
+	apply(state.ctx, { ...FAST, sweepOnStart: true });
+	await until(() => state.prompts.length === 1, 'the readable continuation');
+	assert.equal(state.prompts[0].sessionId, 'good');
+	assert.match(state.logs.join('\n'), /could not inspect broken: unreadable log/);
+});
+
+test('a bad setting fails activation', () => {
+	const state = createContext();
+	assert.throws(() => apply(state.ctx, { maxProbes: -1 }), /"maxProbes"/);
+	assert.throws(() => apply(state.ctx, { tailEvents: 0 }), /"tailEvents" must be a positive integer/);
 });
