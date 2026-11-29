@@ -547,3 +547,28 @@ test('one orphaned turn is continued once, not on every pass', async () => {
 	await new Promise(resolve => { setTimeout(resolve, 80); });
 	assert.equal(state.prompts.length, 1);
 });
+
+test('a long turn whose start is outside the first window is still found', async () => {
+	const tail = [];
+	for (let seq = 1; seq <= 900; seq += 1) {
+		tail.push({ seq, type: 'step/start', time: Date.now() - 10, data: {} });
+	}
+	tail[100] = { seq: 101, type: 'turn/start', time: Date.now() - 20, data: { turn: 1 } };
+	const state = createContext({ sessions: [summary('long', { updatedAt: Date.now() })], tail, eventCount: 900 });
+	apply(state.ctx, { ...FAST, sweepOnStart: true, sweepLookbackEvents: 300 });
+	await until(() => state.prompts.length === 1, 'the deep-read continuation');
+	assert.equal(state.reads.length, 2, 'the window was widened once');
+	assert.equal(state.prompts[0].sessionId, 'long');
+});
+
+test('a turn that became live during the sweep is not interrupted', async () => {
+	const state = createContext({
+		sessions: [summary('live', { updatedAt: Date.now() })],
+		routes: { live: { provider: 'apisix', model: 'auto', status: 'running' } },
+		tail: interruptedTail({ repaired: false }),
+		eventCount: 6
+	});
+	apply(state.ctx, { ...FAST, sweepOnStart: true });
+	await new Promise(resolve => { setTimeout(resolve, 40); });
+	assert.deepEqual(state.prompts, []);
+});

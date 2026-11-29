@@ -228,12 +228,15 @@ export function interruptionFromTail(events, cutoff) {
 	const start = events.findLast(event => event.type === 'turn/start');
 	// A turn that started after the last ending is still open: the process
 	// stopped before the log could record how it ended.
+	// A boundary without a timestamp cannot be shown to be recent, so it is
+	// treated as old rather than resuming on missing data.
+	const startedAt = typeof start?.time === 'number' ? start.time : 0;
 	if (start !== undefined && (ending === undefined || start.seq > ending.seq)) {
-		if (start.time < cutoff) return undefined;
+		if (startedAt < cutoff) return undefined;
 		return { seq: start.seq, turn: start.data?.turn };
 	}
-	if (ending === undefined) return undefined;
-	if (ending.data?.reason?.kind !== 'interrupted' || ending.time < cutoff) return undefined;
+	const endedAt = typeof ending?.time === 'number' ? ending.time : 0;
+	if (ending === undefined || ending.data?.reason?.kind !== 'interrupted' || endedAt < cutoff) return undefined;
 	// A prompt recorded after the ending means somebody already asked to
 	// continue, and the process stopped before that turn could start. Asking
 	// again would append the same message twice.
