@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Forgejo preset",
+    "description": "Adds a Forgejo agent preset that mounts the Forgejo MCP server inside the preset's own scope, so an MCP server costs nothing in the sessions that did not select it. An MCP client registers every tool its server lists, and a Harness-level server is shared by every session: the Forgejo server exposes 457 tools, and because loaded tool areas stay loaded for the life of the shared server process, one session loading two areas puts roughly 15K tokens of tool definitions into every other session's requests and invalidates their cached prefix. This preset keeps the standard toolset and adds the server only for sessions that choose it, starting from one lazy-loading tool and with the admin, repo-settings, and packages areas switched off. Select the Forgejo preset in the session's model and preset picker before git work, and switch back afterwards; the server reads its URL and token from FORGEJO_MCP_LAUNCH's environment, so no credential lives in the patch. Removing the bundle removes the preset and leaves the standard preset untouched."
+  }
+}
