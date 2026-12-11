@@ -1,0 +1,209 @@
+# Agent preset "Forgejo": the standard toolset plus the Forgejo MCP server,
+# mounted inside this preset's own scope.
+#
+# Why: `@deepseek-ai/dsh-mcp-client` registers every tool the server lists, and
+# a Host-level row is visible to every session of every profile. With lazy
+# loading the row starts at one tool, but the areas a session loads stay loaded
+# for the life of the shared server process, so one session's `load_tool_area`
+# call puts ~8K tokens of schemas into every other session's requests, forever.
+# DSH has no per-server tool allow-list, so the lever is where the row is
+# mounted: a registration made in a child scope is invisible to its ancestors,
+# so a preset-scoped row costs nothing in a session that did not select it, and
+# cannot invalidate another session's prompt-cache prefix.
+#
+# `config.plugins` below is a copy of the shipped `standard` preset plus the
+# `mcp-forgejo` row, because a preset declaration carries its whole plugin list
+# and the Loader patch dialect never deep-merges `config`. `test/preset.test.mjs`
+# fails if the copy drifts from the installed `standard` preset. Re-copy after a
+# DSH upgrade: read presets/standard.patch.yml of @deepseek-ai/dsh-web-app.
+- insert:
+    - id: preset-forgejo
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: forgejo
+        name: Forgejo
+        description: >-
+          Standard toolset plus the Forgejo MCP server. Select it for work on a
+          Forgejo or Gitea instance; other sessions carry none of its tool
+          definitions. The server starts with one tool and each loaded area
+          costs about 4-8K tokens, so load only the areas a task needs.
+        order: 2
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a coding agent powered by the {{model}} model.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              # Set false to drop the apply_patch tool beside edit.
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                # Same directory the shipped standard preset resolves — the
+                # skills of @deepseek-ai/dsh-agent-preset — resolved from this
+                # bundle's own base, then the installation anchor, then nothing.
+                # The preset must still activate when neither resolves: a
+                # missing bundled skill directory is a smaller failure than a
+                # preset that no session can start.
+                - !!js >-
+                    (function () {
+                      const path = process.getBuiltinModule('node:path');
+                      const mod = process.getBuiltinModule('node:module');
+                      const spec = '@deepseek-ai/dsh-agent-preset/package.json';
+                      const anchors = [
+                        typeof baseUrl === 'string' ? baseUrl : '',
+                        process.env.DSH_INSTALL_DIR || ''
+                      ];
+                      for (const anchor of anchors) {
+                        if (!anchor) continue;
+                        try {
+                          const requireFrom = mod.createRequire(path.join(anchor, 'index.js'));
+                          return [path.join(path.dirname(requireFrom.resolve(spec)), 'skills')];
+                        } catch {}
+                      }
+                      return [];
+                    })()
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
+
+                    Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
+
+                    The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
+
+                    Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+
+                    Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
+
+                    When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: false
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelection: true
+                  modelDiscovery: true
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+              - id: tool-workflow
+                name: '@deepseek-ai/dsh-tool-workflow'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-office
+            name: '@deepseek-ai/dsh-tool-office'
+          - id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: !!js "!ctx.get('profileContext')"
+          - id: tool-plugin-market
+            name: '@deepseek-ai/dsh-plugin-market/tools'
+            disabled: true
+
+          # The Forgejo MCP server, scoped to this preset only.
+          #
+          # `command` is resolved by the Loader against the Harness process
+          # environment: set FORGEJO_MCP_LAUNCH to a launcher that exports
+          # FORGEJO_URL and FORGEJO_TOKEN, or put `forgejo-mcp` on PATH and rely
+          # on the env below. No URL or token belongs in this file, so the patch
+          # stays safe to publish and to share between machines.
+          - id: mcp-forgejo
+            name: '@deepseek-ai/dsh-mcp-client'
+            config:
+              serverName: forgejo
+              transport: stdio
+              command: !!js "process.env.FORGEJO_MCP_LAUNCH || 'forgejo-mcp-launch'"
+              args: []
+              startupTimeoutMs: 30000
+              toolCallTimeoutMs: 120000
+              env:
+                # Start with the single `load_tool_area` tool instead of listing
+                # all 457 tools: ~0.6K tokens of definitions instead of ~45K.
+                FORGEJO_LAZY_TOOLS: 'true'
+                # Areas never registered, so a session cannot grow the request
+                # past its working set and the model never sees instance
+                # administration. Drop a name to allow it, e.g. use
+                # 'packages' to keep repo settings and admin off. An unknown
+                # name stops the server at startup, so a typo cannot silently
+                # re-enable an area.
+                FORGEJO_DISABLED_AREAS: 'admin,repo-settings,packages'

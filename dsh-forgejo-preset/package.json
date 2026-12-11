@@ -1,0 +1,34 @@
+{
+  "name": "@undernapse/dsh-forgejo-preset",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Agent preset that carries the Forgejo MCP server, so only the sessions that select it pay for its tool definitions",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Undernapse/dsh-plugins.git",
+    "directory": "dsh-forgejo-preset"
+  },
+  "type": "module",
+  "exports": {
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "license": "MIT"
+}
